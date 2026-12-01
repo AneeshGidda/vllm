@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Sized
 from functools import lru_cache
 from typing import (
     Annotated,
@@ -68,12 +68,14 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -115,8 +117,24 @@ from vllm.transformers_utils.processor import _merge_mm_kwargs
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.transformers_utils.utils import convert_model_repo_to_path
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 logger = init_logger(__name__)
+
+_ENCODER_INPUT_KEYS = {
+    "image": ("pixel_values", "patch_positions", "image_grid_thw"),
+    "video": ("pixel_values_videos", "patch_positions_videos", "video_grid_thw"),
+}
+
+# Tokens charged per video window so video graphs pad fewer windows.
+_VIDEO_WINDOW_CHARGE = 16
 
 
 @lru_cache
@@ -1214,7 +1232,7 @@ class LlavaOnevision2VisionTower(nn.Module):
     def device(self) -> torch.device:
         return self.embeddings.patch_embedding.weight.device
 
-    def _build_window_cu_seqlens(self, grid_thw: torch.Tensor) -> np.ndarray:
+    def _build_window_cu_seqlens(self, grid_thw: Sequence[Sequence[int]]) -> np.ndarray:
         """Build cu_seqlens that chunk each sample's T-axis into windows of
         `frame_windows_size` frames.
 
@@ -1224,8 +1242,7 @@ class LlavaOnevision2VisionTower(nn.Module):
         """
         win = self.frame_windows_size
         chunk_lengths: list[int] = []
-        for row in grid_thw.tolist():
-            t, h, w = int(row[0]), int(row[1]), int(row[2])
+        for t, h, w in grid_thw:
             per_frame = h * w
             t_remaining = t
             while t_remaining > 0:
@@ -1240,11 +1257,57 @@ class LlavaOnevision2VisionTower(nn.Module):
         )
         return cu
 
+    def prepare_encoder_metadata(
+        self,
+        grid_thw: Sequence[Sequence[int]],
+        *,
+        pad_to_num_windows: int | None = None,
+        max_seqlen_override: int | None = None,
+        device: torch.device | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Build the attention metadata outside the encoder CUDA graph."""
+        if device is None:
+            device = self.device
+
+        # Build window cu_seqlens, then derive backend-specific attention
+        # metadata (passthrough for FA/SDPA; transformed for FlashInfer).
+        cu_seqlens_np = self._build_window_cu_seqlens(grid_thw)
+        if pad_to_num_windows is not None:
+            num_pad = pad_to_num_windows + 1 - len(cu_seqlens_np)
+            if num_pad > 0:
+                cu_seqlens_np = np.pad(cu_seqlens_np, (0, num_pad), mode="edge")
+
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            self.attn_backend, cu_seqlens_np, device
+        )
+        if max_seqlen_override is not None:
+            max_seqlen_src = np.array([0, max_seqlen_override], dtype=np.int32)
+        else:
+            max_seqlen_src = cu_seqlens_np
+        max_seqlen = torch.tensor(
+            MMEncoderAttention.compute_max_seqlen(self.attn_backend, max_seqlen_src),
+            dtype=torch.int32,
+        )
+        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+            self.attn_backend,
+            cu_seqlens_np,
+            self.embed_dim,
+            self.tp_size,
+            device,
+        )
+        return {
+            "cu_seqlens": cu_seqlens,
+            "max_seqlen": max_seqlen,
+            "sequence_lengths": sequence_lengths,
+        }
+
     def forward(
         self,
         pixel_values: torch.Tensor,
-        grid_thw: torch.Tensor,
+        grid_thw: torch.Tensor | Sequence[Sequence[int]] | None,
         patch_positions: torch.Tensor,
+        *,
+        encoder_metadata: Mapping[str, torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
         x = pixel_values.to(device=self.device, dtype=self.dtype)
         x = self.embeddings(x)
@@ -1254,31 +1317,21 @@ class LlavaOnevision2VisionTower(nn.Module):
             patch_positions.to(self.device)
         )
 
-        # Build window cu_seqlens, then derive backend-specific attention
-        # metadata (passthrough for FA/SDPA; transformed for FlashInfer).
-        cu_seqlens_np = self._build_window_cu_seqlens(grid_thw)
-        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
-            self.attn_backend, cu_seqlens_np, self.device
-        )
-        max_seqlen = torch.tensor(
-            MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens_np),
-            dtype=torch.int32,
-        )
-        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
-            self.attn_backend,
-            cu_seqlens_np,
-            self.embed_dim,
-            self.tp_size,
-            self.device,
-        )
+        if encoder_metadata is None:
+            assert grid_thw is not None
+            if isinstance(grid_thw, torch.Tensor):
+                grid_thw = grid_thw.tolist()
+            encoder_metadata = self.prepare_encoder_metadata(grid_thw)
+        cu_seqlens = encoder_metadata["cu_seqlens"]
+        assert cu_seqlens is not None
 
         for blk in self.encoder.layers:
             x = blk(
                 x,
                 cu_seqlens=cu_seqlens,
                 rotary_pos_emb=rotary_pos_emb,
-                max_seqlen=max_seqlen,
-                sequence_lengths=sequence_lengths,
+                max_seqlen=encoder_metadata["max_seqlen"],
+                sequence_lengths=encoder_metadata.get("sequence_lengths"),
             )
 
         return self.merger(x, patch_positions=patch_positions)
@@ -2011,7 +2064,7 @@ class LlavaOnevision2MultiModalProcessor(
     dummy_inputs=LlavaOnevision2DummyInputsBuilder,
 )
 class LlavaOnevision2ForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP
+    nn.Module, SupportsMultiModal, SupportsEncoderCudaGraph, SupportsPP
 ):
     """vLLM-side OV2 top-level model.
 
@@ -2049,6 +2102,7 @@ class LlavaOnevision2ForConditionalGeneration(
         multimodal_config = vllm_config.model_config.multimodal_config
 
         self.config = config
+        self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
 
         # Build the vision tower under the tower marker so it is shared by the
@@ -2265,6 +2319,223 @@ class LlavaOnevision2ForConditionalGeneration(
                 assert video_input is not None
                 multimodal_embeddings += self._process_video_input(video_input)
         return multimodal_embeddings
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        out_hidden_size = self.config.text_config.hidden_size
+        if isinstance(self.visual, StageMissingLayer):
+            return EncoderCudaGraphConfig(
+                modalities=[], buffer_keys=[], out_hidden_size=out_hidden_size
+            )
+
+        attn_backend = self.visual.attn_backend
+        # TORCH_SDPA syncs on the host and dynamic FP8 scales mutate state.
+        graph_safe = attn_backend != AttentionBackendEnum.TORCH_SDPA and not any(
+            layer.self_attn.attn._fp8_dynamic_scale
+            for layer in self.visual.encoder.layers
+        )
+        modalities = ["image", "video"] if graph_safe else []
+        max_frames = self.get_max_frames_per_video() if "video" in modalities else 1
+        return EncoderCudaGraphConfig(
+            modalities=modalities,
+            buffer_keys=[
+                "pixel_values",
+                "patch_positions",
+                "cu_seqlens",
+                "max_seqlen",
+                "sequence_lengths",
+            ],
+            out_hidden_size=out_hidden_size,
+            padding_logics=MMEncoderAttention.get_cu_seqlens_padding_logics(
+                attn_backend, "cu_seqlens"
+            ),
+            max_frames_per_video=max_frames,
+            # Image graphs are captured apart from video graphs to pad fewer windows.
+            capture_axes=(("image", "video"),) if self._video_enabled() else (),
+        )
+
+    def _video_enabled(self) -> bool:
+        return (
+            self.multimodal_config is None
+            or self.multimodal_config.get_limit_per_prompt("video") > 0
+        )
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        if "image_grid_thw" in mm_kwargs:
+            return "image"
+        if "video_grid_thw" in mm_kwargs:
+            return "video"
+        raise ValueError(
+            "Expected image or video multimodal inputs in mm_kwargs, "
+            f"got {list(mm_kwargs.keys())}."
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return _DEFAULT_MAX_FRAMES
+
+    def _get_encoder_item_rows(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[list[list[int]]]:
+        """Group the grid rows by item."""
+        modality = self.get_input_modality(mm_kwargs)
+        _, _, grid_key = _ENCODER_INPUT_KEYS[modality]
+        rows = mm_kwargs[grid_key].tolist()
+        if modality == "image":
+            return [[row] for row in rows]
+
+        num_frames = mm_kwargs["video_num_frames"]
+        if isinstance(num_frames, torch.Tensor):
+            num_frames = num_frames.flatten().tolist()
+        items: list[list[list[int]]] = []
+        start = 0
+        for n in map(int, num_frames):
+            end, frames = start, 0
+            # A video spans n frames and one row may hold several.
+            while frames < n and end < len(rows):
+                frames += rows[end][0]
+                end += 1
+            if frames != n:
+                raise ValueError(f"video_grid_thw rows do not add up to {n} frames.")
+            items.append(rows[start:end])
+            start = end
+        if start != len(rows):
+            raise ValueError("video_grid_thw has rows beyond video_num_frames.")
+        return items
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        m = self.visual.spatial_merge_size
+        win = self.visual.frame_windows_size
+        is_video = self.get_input_modality(mm_kwargs) == "video"
+        specs: list[EncoderItemSpec] = []
+        for rows in self._get_encoder_item_rows(mm_kwargs):
+            num_patches = sum(t * h * w for t, h, w in rows)
+            tokens = num_patches // m**2
+            path_tokens = {}
+            if is_video:
+                num_windows = sum(-(-t // win) for t, _, _ in rows)
+                path_tokens["default"] = max(tokens, _VIDEO_WINDOW_CHARGE * num_windows)
+            specs.append(
+                EncoderItemSpec(
+                    input_size=num_patches,
+                    output_tokens=tokens,
+                    path_output_tokens=path_tokens,
+                )
+            )
+        return specs
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        modality = self.get_input_modality(mm_kwargs)
+        pv_key, pos_key, grid_key = _ENCODER_INPUT_KEYS[modality]
+        items = self._get_encoder_item_rows(mm_kwargs)
+        offsets = [0]
+        for rows in items:
+            offsets.append(offsets[-1] + sum(t * h * w for t, h, w in rows))
+
+        def gather(x: torch.Tensor) -> torch.Tensor:
+            slices = [x[offsets[i] : offsets[i + 1]] for i in indices]
+            if len(slices) == 1:
+                return slices[0]
+            return torch.cat(slices) if slices else x[:0]
+
+        # Keep grids on CPU to avoid device syncs at replay.
+        selected = {
+            pv_key: gather(mm_kwargs[pv_key]),
+            pos_key: gather(mm_kwargs[pos_key]),
+            grid_key: torch.tensor(
+                [row for i in indices for row in items[i]], dtype=torch.long
+            ).reshape(-1, 3),
+        }
+        if modality == "video":
+            selected["video_num_frames"] = torch.tensor(
+                [sum(row[0] for row in items[i]) for i in indices], dtype=torch.long
+            )
+        if self._video_enabled():
+            selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = (modality,)
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        m = self.visual.spatial_merge_size
+        num_patches = token_budget * m**2
+        embeddings = self.visual.embeddings
+        # max_seqlen must cover one window filling the whole budget.
+        if axis_keys == ("image",):
+            max_frames_per_batch = 0
+        max_windows = min(max_frames_per_batch, token_budget // _VIDEO_WINDOW_CHARGE)
+        metadata = self.visual.prepare_encoder_metadata(
+            [[1, m, token_budget * m]],
+            pad_to_num_windows=max(max_batch_size, max_windows),
+            max_seqlen_override=num_patches,
+            device=device,
+        )
+        values = metadata | {
+            "pixel_values": torch.zeros(
+                num_patches,
+                embeddings.in_channels * embeddings.patch_size**2,
+                device=device,
+                dtype=dtype,
+            ),
+            "patch_positions": torch.zeros(
+                num_patches, 3, device=device, dtype=torch.long
+            ),
+        }
+        return EncoderCudaGraphCaptureInputs(
+            values={k: v for k, v in values.items() if v is not None}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        pv_key, pos_key, grid_key = _ENCODER_INPUT_KEYS[
+            self.get_input_modality(mm_kwargs)
+        ]
+        metadata = self.visual.prepare_encoder_metadata(mm_kwargs[grid_key].tolist())
+        # max_seqlen is fixed at capture.
+        metadata.pop("max_seqlen")
+        return EncoderCudaGraphReplayBuffers(
+            values=metadata
+            | {
+                "pixel_values": mm_kwargs[pv_key],
+                "patch_positions": mm_kwargs[pos_key],
+            }
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self.visual(
+            values["pixel_values"],
+            grid_thw=None,
+            patch_positions=values["patch_positions"],
+            encoder_metadata=values,
+        )
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        pv_key, pos_key, grid_key = _ENCODER_INPUT_KEYS[
+            self.get_input_modality(mm_kwargs)
+        ]
+        return self.visual(mm_kwargs[pv_key], mm_kwargs[grid_key], mm_kwargs[pos_key])
 
     def get_input_embeddings(
         self,

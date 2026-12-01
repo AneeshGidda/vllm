@@ -580,6 +580,31 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "llava_onevision2": VitCudagraphTestConfig(
+        model="lmms-lab-encoder/LLaVA-OneVision-2-8B-Instruct",
+        image_prompt=qwen_vl_chat_template(
+            "<|vision_start|><|image_pad|><|vision_end|>What is in this image?"
+        ),
+        video_prompt=qwen_vl_chat_template(
+            "<|vision_start|><|video_pad|><|vision_end|>"
+            "Describe this video in one sentence."
+        ),
+        needs_video_metadata=True,
+        num_video_frames=4,
+        max_model_len=8192,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [4096],
+        },
+        vllm_runner_kwargs={
+            "trust_remote_code": True,
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="LlavaOnevision2ForConditionalGeneration",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
 }
 
 
@@ -1130,6 +1155,103 @@ def test_dots_ocr_vit_cudagraph_replay_and_threshold(
         )
     for token_budgets in results:
         assert token_budgets[-1] == 1024
+
+
+# modality, grid_thw rows, frames per video, expected hits, expected misses
+_LLAVA_ONEVISION2_REPLAY_CASES = [
+    ("image", [[1, 16, 16]], None, 1, 0),
+    ("image", [[1, 20, 20]], None, 1, 0),
+    ("image", [[1, 16, 16]] * 2, None, 2, 0),
+    ("image", [[1, 36, 36]], None, 0, 1),
+    ("video", [[1, 8, 8]] * 4, [4], 1, 0),
+    ("video", [[1, 8, 8]] * 4, [3, 1], 2, 0),
+    ("video", [[6, 8, 8]], [6], 1, 0),
+    ("video", [[1, 4, 4]] * 16, [16], 1, 0),
+    ("video", [[1, 2, 2]] * 65, [65], 0, 1),
+]
+
+
+def _check_llava_onevision2_replay_and_threshold(worker, cases):
+    """Compare graph hits, misses and outputs with eager for each case."""
+    import torch
+
+    from vllm.utils.torch_utils import set_random_seed
+
+    runner = worker.model_runner
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    model = runner.model
+    embeddings = model.visual.embeddings
+    set_random_seed(0)
+    with torch.inference_mode():
+        for modality, grids, num_frames, hits, misses in cases:
+            case = (modality, grids, num_frames)
+            num_patches = sum(t * h * w for t, h, w in grids)
+            pixel_values = torch.randn(
+                num_patches,
+                embeddings.in_channels * embeddings.patch_size**2,
+                device=runner.device,
+                dtype=torch.bfloat16,
+            )
+            patch_positions = torch.randint(
+                0, 64, (num_patches, 3), device=runner.device
+            )
+            grid_thw = torch.tensor(grids)
+            if modality == "image":
+                kwargs = {
+                    "pixel_values": pixel_values,
+                    "patch_positions": patch_positions,
+                    "image_grid_thw": grid_thw,
+                }
+            else:
+                kwargs = {
+                    "pixel_values_videos": pixel_values,
+                    "patch_positions_videos": patch_positions,
+                    "video_grid_thw": grid_thw,
+                    "video_num_frames": torch.tensor(num_frames),
+                }
+            before = manager.get_cumulative_stats()
+            actual = manager.execute(kwargs)
+            after = manager.get_cumulative_stats()
+            assert after["graph_hits"] - before["graph_hits"] == hits, case
+            assert after["graph_misses"] - before["graph_misses"] == misses, case
+            expected = model.embed_multimodal(**kwargs)
+            assert [x.shape for x in actual] == [x.shape for x in expected], case
+            actual_cat, expected_cat = torch.cat(actual), torch.cat(expected)
+            assert torch.isfinite(actual_cat).all(), case
+            assert expected_cat.abs().max() > 0, case
+            # Allow two bf16 ulps since replay runs padded GEMMs.
+            bound = 2 * expected_cat.abs().max().item() * 2**-7
+            diff = (actual_cat.float() - expected_cat.float()).abs().max().item()
+            assert diff <= bound, f"{case}: max abs diff {diff} > {bound}"
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_llava_onevision2_vit_cudagraph_replay_and_threshold(vllm_runner, monkeypatch):
+    """Replay matches eager and batches beyond the captured budgets run eagerly."""
+    # collective_rpc sends a partial function, which needs pickle.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS["llava_onevision2"]
+    with vllm_runner(
+        config.model,
+        dtype=config.dtype,
+        max_model_len=config.max_model_len,
+        max_num_seqs=config.max_num_seqs,
+        limit_mm_per_prompt={"image": 1, "video": 1},
+        compilation_config={
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [64, 256],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        **config.vllm_runner_kwargs,
+    ) as vllm_model:
+        vllm_model.llm.collective_rpc(
+            partial(
+                _check_llava_onevision2_replay_and_threshold,
+                cases=_LLAVA_ONEVISION2_REPLAY_CASES,
+            )
+        )
 
 
 @pytest.mark.core_model
