@@ -35,7 +35,11 @@ def vqa_ppl_test(
         mm_processor_kwargs = {}
 
     processor = (
-        AutoProcessor.from_pretrained(model_info.name, revision=model_info.revision)
+        AutoProcessor.from_pretrained(
+            model_info.name,
+            revision=model_info.revision,
+            trust_remote_code=model_info.trust_remote_code,
+        )
         if model_info.image_placeholder is None
         else AutoTokenizer.from_pretrained(
             model_info.name,
@@ -85,7 +89,7 @@ def vqa_ppl_test(
         revision=model_info.revision,
         gpu_memory_utilization=0.7,
         max_num_seqs=1,
-        max_model_len=4096,
+        max_model_len=model_info.max_model_len or 4096,
         mm_processor_kwargs=mm_processor_kwargs,
         **vllm_extra_kwargs,
     ) as vllm_model:

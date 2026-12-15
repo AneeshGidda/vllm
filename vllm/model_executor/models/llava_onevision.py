@@ -709,7 +709,6 @@ class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         patch_embeddings: torch.Tensor,
         *,
         image_newline=None,
-        vision_aspect_ratio="anyres_max_9",
         strategy: str,
     ) -> torch.Tensor:
         if strategy == "flat":
@@ -756,20 +755,22 @@ class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     other_patch_embeds = unpad_image(
                         other_patch_embeds, (orig_height, orig_width)
                     )
-                    max_num_patches = int(
-                        vision_aspect_ratio.removeprefix("anyres_max_")
-                    )
-                    channels, curr_height, curr_width = other_patch_embeds.shape
-                    ratio = math.sqrt(
-                        curr_height * curr_width / (max_num_patches * height**2)
-                    )
-                    if ratio > 1.1:
-                        other_patch_embeds = other_patch_embeds[None]
-                        other_patch_embeds = nn.functional.interpolate(
-                            other_patch_embeds,
-                            [int(curr_height // ratio), int(curr_width // ratio)],
-                            mode="bilinear",
-                        )[0]
+                    vision_aspect_ratio = self.config.vision_aspect_ratio
+                    if vision_aspect_ratio.startswith("anyres_max_"):
+                        max_num_patches = int(
+                            vision_aspect_ratio.removeprefix("anyres_max_")
+                        )
+                        channels, curr_height, curr_width = other_patch_embeds.shape
+                        ratio = math.sqrt(
+                            curr_height * curr_width / (max_num_patches * height**2)
+                        )
+                        if ratio > 1.1:
+                            other_patch_embeds = other_patch_embeds[None]
+                            other_patch_embeds = nn.functional.interpolate(
+                                other_patch_embeds,
+                                [int(curr_height // ratio), int(curr_width // ratio)],
+                                mode="bilinear",
+                            )[0]
                     if image_newline is not None:
                         other_patch_embeds = torch.cat(
                             (
